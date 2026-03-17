@@ -6,6 +6,8 @@ Built with FastMCP for a cleaner, more Pythonic approach.
 """
 
 import json
+import re
+from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse, parse_qs
 
@@ -16,6 +18,9 @@ import yt_dlp
 
 
 mcp = FastMCP("youtube-mcp")
+
+# Directory where transcripts are cached as JSON files
+TRANSCRIPTS_DIR = Path(__file__).parent.parent / "transcripts"
 
 
 def extract_video_id(url_or_id: str) -> str:
@@ -189,6 +194,91 @@ def get_youtube_video_info(
         JSON string containing video metadata and transcript
     """
     return _get_youtube_video_info_impl(video_url_or_id, language_codes)
+
+
+def _format_timestamp(seconds: float) -> str:
+    """Format seconds as H:MM:SS or M:SS."""
+    h, rem = divmod(int(seconds), 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return f"{h}:{m:02d}:{s:02d}"
+    return f"{m}:{s:02d}"
+
+
+def _search_transcript_impl(video_id: str, query: str, context_seconds: float = 30) -> str:
+    """Search a video transcript for a keyword/phrase. Returns JSON with matches."""
+    # Try loading from cached file first
+    transcript_file = TRANSCRIPTS_DIR / f"{video_id}.json"
+    if transcript_file.exists():
+        segments = json.loads(transcript_file.read_text())
+    else:
+        # Fetch live and cache
+        transcript_data = get_video_transcript(video_id)
+        if "error" in transcript_data:
+            return json.dumps({"error": transcript_data["error"]})
+        segments = transcript_data.get("segments", [])
+        TRANSCRIPTS_DIR.mkdir(exist_ok=True)
+        transcript_file.write_text(json.dumps(segments))
+
+    if not segments:
+        return json.dumps({"error": "No transcript segments found"})
+
+    # Search for query (case-insensitive) across segments
+    pattern = re.compile(re.escape(query), re.IGNORECASE)
+    matches = []
+    seen_ranges = []
+
+    for i, seg in enumerate(segments):
+        if pattern.search(seg.get("text", "")):
+            seg_start = seg.get("start", 0)
+
+            # Skip if this match overlaps with one we already found
+            if any(abs(seg_start - s) < context_seconds for s in seen_ranges):
+                continue
+            seen_ranges.append(seg_start)
+
+            # Gather surrounding context
+            context_start = seg_start - context_seconds
+            context_end = seg_start + context_seconds
+            context_texts = []
+            for s in segments:
+                s_start = s.get("start", 0)
+                if context_start <= s_start <= context_end:
+                    context_texts.append(s.get("text", ""))
+
+            matches.append({
+                "timestamp": _format_timestamp(seg_start),
+                "start_seconds": seg_start,
+                "text": " ".join(context_texts),
+            })
+
+            if len(matches) >= 10:
+                break
+
+    return json.dumps({
+        "query": query,
+        "video_id": video_id,
+        "match_count": len(matches),
+        "matches": matches,
+    }, indent=2)
+
+
+@mcp.tool()
+def search_transcript(video_id: str, query: str, context_seconds: float = 30) -> str:
+    """
+    Search a YouTube video's transcript for a keyword or phrase.
+    Returns matching segments with timestamps. Use this to find specific
+    parts of a video transcript when answering questions.
+
+    Args:
+        video_id: The YouTube video ID
+        query: Search term or phrase to find in the transcript
+        context_seconds: How many seconds of surrounding context to include (default 30)
+
+    Returns:
+        JSON with matching transcript excerpts and their timestamps
+    """
+    return _search_transcript_impl(video_id, query, context_seconds)
 
 
 if __name__ == "__main__":
